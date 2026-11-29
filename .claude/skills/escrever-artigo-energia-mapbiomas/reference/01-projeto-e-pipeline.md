@@ -87,6 +87,18 @@ O pipeline se divide logo na origem em duas rotas que compartilham a mesma fonte
    mosaico completo, a predição usa uma **janela deslizante** (sliding window) com sobreposição
    entre janelas vizinhas, e os pixels sobrepostos são combinados por uma média ponderada
    ("blending") para evitar descontinuidades visíveis nas bordas das janelas.
+
+   Há também um fluxo de inferência em lote voltado para **revisão** (novembro de 2026), usado
+   sobre os mosaicos GeoTIFF de 2025 com o modelo U-Net + ResNet-50 de 5 bandas:
+   - cada GeoTIFF é cortado em janelas de 256×256 pixels com 32 pixels de sobreposição;
+   - só são mantidas as janelas com pelo menos 20 pixels classificados como usina
+     (probabilidade ≥ 0,5); o restante é descartado, o que reduz bastante a área marcada;
+   - as janelas mantidas são juntadas num raster binário por imagem (na sobreposição, vale o
+     máximo, não uma média);
+   - o fluxo gera uma **grade de retângulos** (limites de cada imagem e de cada janela com
+     usina) que é carregada no Earth Engine para inspeção manual das áreas detectadas;
+   - para acelerar a leitura, as imagens são copiadas em lotes de 10 de um HD para um SSD
+     temporário, processadas lá, e só o resultado volta para o HD.
 6. **Publicação incremental.** Os mosaicos de predição por região/ano são convertidos para
    **Cloud Optimized GeoTIFF (COG)** — um formato de GeoTIFF otimizado para leitura parcial
    remota — e enviados a um bucket do Google Cloud Storage, de onde são finalmente importados
@@ -179,6 +191,6 @@ duas gerações convivem no mesmo catálogo de modelos treinados.
 - A origem exata de alguns dos dados brutos usados nos gráficos finais — parte deles foi gerada
   manualmente, fora de qualquer script rastreado, o que significa que não há um passo
   automatizado e auditável reproduzindo esses números a partir do zero.
-- Métricas finais de desempenho (Dice, IoU) para os checkpoints mais recentes do modelo atual —
-  elas existem apenas para a geração anterior (8 bandas). Ver `02-arquiteturas-modelos.md` para
-  o detalhamento exato de quais backbones têm métricas e quais não têm.
+- Métricas em um conjunto de **teste independente** para o modelo atual (5 bandas). Existem
+  métricas de validação da rodada "V_1" (Dice ~0,79), mas não de teste. Ver
+  `02-arquiteturas-modelos.md` para quais backbones têm métricas e quais não têm.

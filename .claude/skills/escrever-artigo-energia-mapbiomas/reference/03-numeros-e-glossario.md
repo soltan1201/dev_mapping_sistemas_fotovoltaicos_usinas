@@ -23,6 +23,11 @@ invente: pergunte a quem pediu o artigo ou marque como "não informado" no texto
 | Backbones implementados | 11 chaves / 10 arquiteturas distintas | ResNeXt50 é, na prática, um alias de ResNet50 (ver `02-arquiteturas-modelos.md`) |
 | Melhor val_dice registrado (geração legado, 8 bandas) | 0,910 | Backbone ResNet-152 |
 | Melhor val_iou registrado (geração legado, 8 bandas) | 0,920 | Backbone ResNet-152 |
+| val_dice do modelo atual (5 bandas, rodada V_1) | 0,790 | U-Net + ResNet-50, modelo padrão de inferência; ResNet-152 0,787 e EfficientNet-B7 0,783 (empate prático) |
+| val_iou do modelo atual (5 bandas, rodada V_1) | 0,719 | U-Net + ResNet-50 |
+| Recall / precisão de validação do modelo atual | ~0,97 / ~0,73 | Detecta quase tudo; ~27% dos pixels marcados não são usina, daí a revisão manual |
+| Janela de inferência / sobreposição | 256 px / 32 px | Passo de 224 px entre janelas |
+| Filtro mínimo por janela na inferência | 20 pixels FV | Janelas com menos pixels acima do threshold 0,5 são descartadas |
 
 ## Linha do tempo simplificada de uma predição, do dado bruto ao mapa público
 

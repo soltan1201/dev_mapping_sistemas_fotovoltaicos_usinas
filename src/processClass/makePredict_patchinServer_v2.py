@@ -28,7 +28,7 @@ Saída do modo tif (em <output-dir>):
   grade_predict_fv.gpkg   → as duas camadas acima (se geopandas disponível)
   progresso.csv           → status por imagem (usado para retomar)
 
-Staging SSD (opcional, padrão /Dados/db_image_tmp):
+Staging SSD (opcional, padrão /home/superusuario/Dados/db_image_tmp):
   copia lotes de N TIFs (padrão 10) do HD para <staging>/lote_NNNN/entrada,
   prediz no SSD (<staging>/lote_NNNN/pred), move os _pred.tif para o HD e
   apaga o lote. O próximo lote é copiado em segundo plano durante o predict.
@@ -61,8 +61,44 @@ try:
     HAS_TQDM = True
 except ImportError:
     HAS_TQDM = False
-    def tqdm(it, **kw):
-        return it
+
+    class tqdm:
+        """Barra de progresso mínima (fallback quando tqdm não está instalado)."""
+        def __init__(self, iterable=None, total=None, desc='', unit='it', **kw):
+            self.iterable = iterable
+            self.total = total if total is not None else (
+                len(iterable) if iterable is not None else 0)
+            self.desc, self.unit, self.n, self.postfix = desc, unit, 0, ''
+            self.t0 = __import__('time').time()
+
+        def __iter__(self):
+            for x in self.iterable:
+                yield x
+                self.update(1)
+            self.close()
+
+        def set_postfix_str(self, s, refresh=True):
+            self.postfix = s
+
+        def update(self, k=1):
+            self.n += k
+            if self.n == self.total or self.n % max(1, self.total // 100) == 0:
+                self._draw()
+
+        def _draw(self):
+            frac = self.n / self.total if self.total else 1.0
+            width = 30
+            bar = '█' * int(frac * width) + '░' * (width - int(frac * width))
+            dt = __import__('time').time() - self.t0
+            eta = dt / self.n * (self.total - self.n) if self.n else 0
+            sys.stderr.write(f'\r{self.desc} |{bar}| {self.n}/{self.total} {self.unit} '
+                             f'{frac:4.0%} [{dt:.0f}s<{eta:.0f}s] {self.postfix}   ')
+            sys.stderr.flush()
+
+        def close(self):
+            self._draw()
+            sys.stderr.write('\n')
+            sys.stderr.flush()
 
 # Registra todos os custom objects com os packages corretos (igual ao Colab)
 _HERE = Path(__file__).resolve().parent
@@ -712,8 +748,11 @@ def predict_one_tif(model, tif_path: Path, out_path: Path, batch_size: int,
                 }))
 
         batch_arr, batch_rc = [], []
-        for r, c in tqdm(windows, desc='     predict', unit='patch',
-                         leave=False, ncols=90):
+        pbar = tqdm(total=n_total, desc=f'     {len(rows)}x{len(cols)} pedazinhos',
+                    unit='patch', leave=True, ncols=110)
+        for r, c in windows:
+            pbar.update(1)
+            pbar.set_postfix_str(f'FV {len(fv_patches)}', refresh=False)
             arr = src.read(indexes=list(range(1, N_BANDS + 1)),
                            window=Window(c, r, PATCH_SIZE, PATCH_SIZE),
                            boundless=True, fill_value=0)   # (C,256,256), pad zeros
@@ -727,6 +766,8 @@ def predict_one_tif(model, tif_path: Path, out_path: Path, batch_size: int,
                 batch_arr, batch_rc = [], []
         if batch_arr:
             flush(batch_arr, batch_rc)
+        pbar.set_postfix_str(f'FV {len(fv_patches)} | vazios {n_empty}')
+        pbar.close()
 
     # Total de pixels FV na imagem juntada (sem contagem dupla da sobreposição)
     pixels_fv = 0
@@ -1069,7 +1110,7 @@ def collect_params() -> dict:
 DEFAULT_MODEL = 'V_1/best_5L_unet_resnet50_20261127_2149_v4.keras'
 DEFAULT_TIF_DIR = '~/almacen/db_images/tif_planet_2025'
 DEFAULT_TIF_OUT = '~/almacen/db_images/predict_fv_tif_2025'
-DEFAULT_STAGING = '/Dados/db_image_tmp'
+DEFAULT_STAGING = '/home/superusuario/Dados/db_image_tmp'
 
 
 def main():

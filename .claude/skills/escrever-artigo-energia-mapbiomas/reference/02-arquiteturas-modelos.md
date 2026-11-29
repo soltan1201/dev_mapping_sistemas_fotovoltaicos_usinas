@@ -172,8 +172,10 @@ que sempre usa (256, 256, 5) e nenhum peso pré-treinado (ver seção acima).
 - **Status de treino neste projeto:** na geração anterior do modelo (8 bandas), o ResNet-152
   foi o melhor resultado obtido entre todos os backbones testados; o ResNet-50 teve uma
   execução parcial razoável e uma que não convergiu; o ResNet-101 não convergiu. Na geração
-  atual (5 bandas), há checkpoints salvos para resnet152 e resnet50, mas ainda sem métricas
-  finais registradas.
+  atual (5 bandas), a rodada de treino "V_1" (novembro de 2026) registrou métricas de validação
+  para U-Net + ResNet-50 e U-Net + ResNet-152 (ver "Status de treinamento consolidado"). O
+  ResNet-50 ficou marginalmente à frente (val_dice 0,790 contra 0,787) e, por ser ~3× menor,
+  foi adotado como modelo padrão de inferência.
 
 ### ResNeXt-50 (32×4d) — atenção: nome não corresponde à implementação atual
 
@@ -250,9 +252,10 @@ que sempre usa (256, 256, 5) e nenhum peso pré-treinado (ver seção acima).
 - **Por que o nome "EfficientNet":** o método de escalonamento composto atinge muito mais
   acurácia por unidade de custo computacional do que o escalonamento arbitrário praticado
   anteriormente; o número B0-B7 indexa o valor do coeficiente de escala usado.
-- **Status de treino neste projeto:** B0 e B3 sem nenhuma execução de treino registrada; B7 tem
-  um checkpoint salvo na geração atual (5 bandas), sem métricas finais registradas ainda, e é o
-  backbone citado no notebook usado para gerar predições de exemplo.
+- **Status de treino neste projeto:** B0 e B3 sem nenhuma execução de treino registrada; B7 foi
+  treinado na rodada "V_1" da geração atual (5 bandas), com val_dice 0,783 — o mais baixo dos
+  três backbones dessa rodada, embora a diferença seja pequena. É também o backbone citado no
+  notebook usado para gerar predições de exemplo.
 
 ### Inception-ResNet-v2
 
@@ -283,14 +286,39 @@ resnet152 (melhor resultado da série), resnext50 (na prática, ResNet-50 — ve
 xception e mobilenet convergiram bem; resnet50 teve uma execução parcial razoável e uma que não
 convergiu; resnet101 não convergiu.
 
-**Geração atual (5 bandas espectrais) — checkpoint salvo, mas sem métricas finais registradas
-ainda:** efficientnetb7, inceptionresnetv2 (configuração atual do notebook de treino),
-resnet152, resnext50 e resnet50.
+**Geração atual (5 bandas espectrais), rodada "V_1" (novembro de 2026) — com métricas de
+validação registradas.** Os três modelos são U-Net com 5 bandas (blue, green, red, pvi, pvpi) e
+loss Focal Tversky + Boundary. Os valores abaixo são da época de menor val_loss, que é a época
+salva no checkpoint:
+
+| Backbone | Épocas | val_loss | val_dice | val_iou | val_precision | val_recall | Checkpoint |
+|---|---|---|---|---|---|---|---|
+| ResNet-50 | 170 | 0,251 | **0,790** | 0,719 | 0,735 | **0,969** | 188 MB |
+| ResNet-152 | 138 | 0,257 | 0,787 | 0,719 | 0,736 | 0,967 | 606 MB |
+| EfficientNet-B7 | 103 | 0,262 | 0,783 | 0,713 | 0,731 | 0,966 | 613 MB |
+
+Como ler esses números:
+- **As diferenças entre os três são pequenas** (cerca de 0,003 a 0,007 de Dice) e provavelmente
+  estão dentro do ruído. Não apresente nenhum dos três como "claramente superior". O ResNet-50
+  foi adotado como padrão de inferência por empatar com o melhor e ser cerca de 3× menor (mais
+  rápido).
+- **Perfil de erro: recall alto (~0,97), precisão moderada (~0,73).** O modelo encontra quase
+  todos os pixels de usina, mas cerca de 27% dos pixels que ele marca como usina não são. Por
+  isso o fluxo de inferência gera uma grade de áreas detectadas para revisão manual no Earth
+  Engine.
+- São métricas do conjunto de **validação**, que também foi usado para escolher o checkpoint.
+  Não há ainda métricas em um conjunto de teste independente.
+- **Não compare diretamente com os números da geração legado (Dice 0,910).** Mudaram as
+  bandas de entrada, o conjunto de dados e a loss; uma queda aparente de Dice não significa
+  que o modelo novo seja pior no mapa final.
+
+**Geração atual (5 bandas) — checkpoint salvo, sem métricas registradas:** inceptionresnetv2
+(configuração atual do notebook de treino) e resnext50.
 
 **Sem nenhuma execução de treino registrada até o momento, em nenhuma das duas gerações:**
 inceptionv3, efficientnetb0, efficientnetb3, e a cabeça de segmentação SegFormer-B5 (nova).
 
-Qualquer artigo que discuta "quão bem o modelo funciona" deve se apoiar apenas nos números da
-geração anterior (os únicos com métricas registradas), deixando claro que são de uma versão
-mais antiga do modelo, com 8 bandas espectrais de entrada — não da configuração de 5 bandas
-usada atualmente.
+Qualquer artigo que discuta "quão bem o modelo funciona" deve dizer de qual geração vem o
+número. Para o modelo atual (5 bandas), use os números da rodada "V_1" acima (Dice ~0,79,
+recall ~0,97, precisão ~0,73), deixando claro que são de validação. Os números da geração
+anterior (Dice 0,910) são de uma versão mais antiga, com 8 bandas de entrada.

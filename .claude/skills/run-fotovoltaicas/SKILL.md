@@ -168,6 +168,54 @@ Saída: lista de `{region_id}_{ano}` ausentes agrupados por região.
 
 ---
 
+## Predict em lote a partir de TIFs — `makePredict_patchinServer_v2.py`
+
+Fluxo de inferência para revisão (mosaicos 2025). **Não gera `predict_index.json`**; a saída
+é um raster binário por imagem e uma grade de retângulos para inspecionar no GEE.
+
+```bash
+cd src/processClass
+python makePredict_patchinServer_v2.py     # rodar dentro de tmux/screen
+```
+
+Os parâmetros são pedidos com `input()` (Enter aceita o padrão), sem argparse. Por isso o
+script **não roda com `nohup` nem em segundo plano sem terminal**.
+
+| Pergunta | Padrão |
+|---|---|
+| Modelo (lista numerada de `src/models/**/*.keras`) | `V_1/best_5L_unet_resnet50_20261127_2149_v4.keras` |
+| Formato de entrada | `tif` (também `npy`, `tfrecord`, `gee-tfrecord`) |
+| Pasta dos TIFs (HD) | `~/almacen/db_images/tif_planet_2025` |
+| Pasta de saída (HD) | `~/almacen/db_images/predict_fv_tif_2025` |
+| Threshold / sobreposição / mínimo de pixels FV por pedaço / batch | 0.5 / 32 px / 20 / 8 |
+| Copiar lotes para SSD? / pasta SSD / imagens por lote | s / `/home/superusuario/Dados/db_image_tmp` / 10 |
+| Notificação `notify-send` por lote | n |
+
+Por que ResNet50 é o padrão: na rodada V_1 teve val_loss 0.2508 e val_dice 0.7903, contra
+0.2571/0.7872 do resnet152 e 0.2623/0.7831 do efficientnetb7. É um empate prático, e o
+resnet50 é cerca de 3× menor (188 MB), portanto mais rápido. Os três têm precisão ~0.73 e
+recall ~0.97.
+
+O que acontece com cada TIF (5 bandas Int16 ×10000, EPSG:3857, 4.77 m):
+1. Janelas de 256 px com passo de 224 px (sobreposição de 32 px), lidas aos pedaços com rasterio.
+2. Pedaços vazios são pulados; os outros são divididos por 10000 e vão para o modelo em batch.
+3. Só fica o pedaço com pelo menos 20 px de probabilidade ≥ 0.5. Na sobreposição vale o máximo.
+4. `<nome>_pred.tif` (uint8 0/1, deflate, sparse) é criado só se a imagem tiver FV.
+5. Com staging: os lotes vão para `<ssd>/lote_NNNN/entrada`, o predict roda no SSD, o `_pred.tif`
+   é movido para o HD e o lote é apagado. O próximo lote é copiado em segundo plano.
+
+Saída (pasta de saída no HD):
+- `grade_imagens.geojson`: limites de cada TIF, com status, pedaços, pixels FV e hectares (EPSG:4326).
+- `grade_patches_fv.geojson`: limites de cada pedaço com FV. É a grade para subir como asset no GEE.
+- `grade_predict_fv.gpkg`: as duas camadas juntas (só se o geopandas estiver instalado).
+- `progresso.csv`: permite retomar. Imagens `ok` ou `sem_fv` são puladas; as de `erro` são refeitas.
+
+Log: `[45/2500] imagem: X.tif | 1600 pedazinhos (40x40)`, depois uma barra de progresso dos
+pedaços com o contador de FV (usa tqdm; sem tqdm, cai numa barra própria), e um bloco
+`LOTE k/N CONCLUÍDO` com o ETA a cada lote.
+
+---
+
 ## Gotchas
 
 - **`predict_index.json` não existe** → `makePredict_fromTIF.py` precisa ter rodado ao menos uma vez. Alternativa: criar manualmente (ver seção Dados de teste).
@@ -175,6 +223,8 @@ Saída: lista de `{region_id}_{ano}` ausentes agrupados por região.
 - **Conta de serviço sem permissão de escrita no Drive** → o download funciona normalmente; só o step de mover para lixeira falha com 403 — tratado com try/except separado em `read_TIF_from_gdrive.py`.
 - **`pip install` bloqueado no Arch Linux** → adicionar `--break-system-packages`.
 - **Dash 4.x** — callback `Output`/`Input` vêm de `dash` diretamente (não `dash.dependencies`).
+- **`makePredict_patchinServer_v2.py` travado esperando entrada** → ele usa `input()`; rode em tmux/screen, nunca com `nohup`/`&`.
+- **Sobras em `<ssd>/lote_*`** → são apagadas sozinhas no início e no fim do script; só pastas `lote_*` são tocadas.
 - **Bandas do mosaico**: ordem rasterio é 1=blue, 2=green, 3=red, 4=pvi, 5=pvpi → RGB usa `src.read([3, 2, 1])`.
 
 ---
