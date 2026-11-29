@@ -28,6 +28,11 @@ Saída do modo tif (em <output-dir>):
   grade_predict_fv.gpkg   → as duas camadas acima (se geopandas disponível)
   progresso.csv           → status por imagem (usado para retomar)
 
+Staging SSD (opcional, padrão /Dados/db_image_tmp):
+  copia lotes de N TIFs (padrão 10) do HD para <staging>/lote_NNNN/entrada,
+  prediz no SSD (<staging>/lote_NNNN/pred), move os _pred.tif para o HD e
+  apaga o lote. O próximo lote é copiado em segundo plano durante o predict.
+
 Saída dos modos npy/tfrecord (por patch):
   <output-dir>/<region_id>/<year>/patch_r<row>_c<col>_pred.npy   →  (256,256) float32 [0,1]
   <output-dir>/<region_id>/<year>/patch_r<row>_c<col>_pred.json  →  metadados + params
@@ -745,9 +750,50 @@ def predict_one_tif(model, tif_path: Path, out_path: Path, batch_size: int,
     }
 
 
+def _copy_lote(srcs: list, dest_dir: Path) -> list:
+    """
+    Copia um lote de TIFs (HD → SSD). Verifica espaço livre antes.
+    Cópia vai para .part e é renomeada no fim — nunca deixa arquivo pela metade.
+    """
+    import shutil
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    need = sum(p.stat().st_size for p in srcs)
+    free = shutil.disk_usage(dest_dir).free
+    if free < need * 1.2 + 2 * 1024**3:   # lote + 20% + 2 GB de folga
+        raise OSError(f'Espaço insuficiente no SSD ({dest_dir}): livre '
+                      f'{free / 1024**3:.1f} GB, lote precisa ~{need / 1024**3:.1f} GB')
+    out = []
+    for src in srcs:
+        dst = dest_dir / src.name
+        tmp = dst.with_name(dst.name + '.part')
+        shutil.copyfile(src, tmp)
+        tmp.replace(dst)
+        out.append(dst)
+    return out
+
+
+def _notify(title: str, msg: str):
+    import subprocess
+    try:
+        subprocess.run(['notify-send', title, msg], timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
 def predict_tif(model, input_dir: Path, output_dir: Path, batch_size: int,
                 threshold: float, overlap: int, min_pixels: int,
-                pattern: str):
+                pattern: str, staging_dir=None, lote_size: int = 10,
+                notify: bool = False):
+    """
+    Se staging_dir (SSD) for dado: copia lotes de `lote_size` TIFs do HD para
+    staging_dir/lote_NNNN/entrada, prediz lá (saída em .../pred), move os
+    _pred.tif para output_dir (HD) e apaga o lote. O próximo lote é copiado em
+    segundo plano enquanto a GPU processa o atual.
+    """
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
+
     tifs = sorted(input_dir.rglob(pattern))
     tifs = [p for p in tifs if not p.name.endswith('_pred.tif')]
     if not tifs:
@@ -765,82 +811,152 @@ def predict_tif(model, input_dir: Path, output_dir: Path, batch_size: int,
     already = {f['properties']['imagem'] for f in img_feats}
 
     n_total = len(tifs)
-    n_resume = sum(1 for p in tifs if done.get(p.name, {}).get('status') in ('ok', 'sem_fv'))
-    log.info(f'[TIF] {n_total} imagens encontradas | {n_resume} já processadas (resume) '
-             f'| {n_total - n_resume} a processar')
-
+    pos = {p.name: k for k, p in enumerate(tifs, 1)}   # posição global [k/n_total]
+    width = len(str(n_total))
     stats = {'ok': 0, 'sem_fv': 0, 'erro': 0, 'pulado': 0}
     total_ha = 0.0
-    t_proc = []
+    todo = []
+    for p in tifs:
+        prev = done.get(p.name)
+        if prev and prev.get('status') in ('ok', 'sem_fv'):
+            stats['pulado'] += 1
+            total_ha += float(prev.get('area_ha') or 0)
+        else:
+            todo.append(p)
+
+    lotes = [todo[k:k + lote_size] for k in range(0, len(todo), lote_size)]
+    n_lotes = len(lotes)
+    log.info(f'[TIF] {n_total} imagens encontradas | {stats["pulado"]} já processadas (resume) '
+             f'| {len(todo)} a processar em {n_lotes} lote(s) de até {lote_size}')
+
+    if staging_dir is not None:
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        for old in staging_dir.glob('lote_*'):   # sobras de execução interrompida
+            shutil.rmtree(old, ignore_errors=True)
+        log.info(f'[TIF] Staging SSD: {staging_dir}  (saída final no HD: {output_dir})')
+
+    def lote_dir(k):
+        return staging_dir / f'lote_{k:04d}'
+
+    def start_copy(executor, k):
+        if staging_dir is None or k >= n_lotes:
+            return None
+        return executor.submit(_copy_lote, lotes[k], lote_dir(k) / 'entrada')
+
+    n_processed = 0
     t_start = time.time()
+    executor = ThreadPoolExecutor(max_workers=1)
 
     try:
-        for i, tif in enumerate(tifs, 1):
-            prefix = f'[{i:>{len(str(n_total))}}/{n_total}]'
-            prev = done.get(tif.name)
-            if prev and prev.get('status') in ('ok', 'sem_fv'):
-                stats['pulado'] += 1
-                total_ha += float(prev.get('area_ha') or 0)
-                continue
+        fut = start_copy(executor, 0)
+        for k, lote in enumerate(lotes):
+            t_lote = time.time()
+            lote_stats = {'ok': 0, 'sem_fv': 0, 'erro': 0, 'ha': 0.0}
 
-            out_path = output_dir / f'{tif.stem}_pred.tif'
-            if out_path.exists():
-                out_path.unlink()   # saída parcial de execução interrompida
-            t0 = time.time()
-            try:
-                res = predict_one_tif(model, tif, out_path, batch_size, threshold,
-                                      overlap, min_pixels, prefix)
-            except Exception as exc:
-                dt = time.time() - t0
-                log.error(f'     ✗ ERRO em {tif.name}: {exc}')
-                stats['erro'] += 1
-                _append_progress(progress_path, {
-                    'imagem': tif.name, 'status': 'erro', 'n_patches': '',
-                    'n_patches_fv': '', 'pixels_fv': '', 'area_ha': '',
-                    'segundos': round(dt, 1)})
-                if out_path.exists():
-                    out_path.unlink()
-                continue
-
-            dt = time.time() - t0
-            t_proc.append(dt)
-            status = 'ok' if res['n_patches_fv'] else 'sem_fv'
-            stats[status] += 1
-            total_ha += res['area_ha']
-
-            # grade: bounds da imagem + bounds dos pedaços FV
-            if tif.name in already:
-                img_feats = [f for f in img_feats if f['properties']['imagem'] != tif.name]
-                fv_feats = [f for f in fv_feats if f['properties']['imagem'] != tif.name]
-            img_feats.append(_bbox_feature(res['img_bounds'], {
-                'imagem': tif.name, 'status': status,
-                'n_patches': res['n_patches'], 'n_patches_fv': res['n_patches_fv'],
-                'pixels_fv': res['pixels_fv'], 'area_ha': res['area_ha'],
-            }))
-            fv_feats.extend(res['fv_features'])
-            already.add(tif.name)
-            _write_geojson(grid_img_path, img_feats)
-            _write_geojson(grid_fv_path, fv_feats)
-            _append_progress(progress_path, {
-                'imagem': tif.name, 'status': status,
-                'n_patches': res['n_patches'], 'n_patches_fv': res['n_patches_fv'],
-                'pixels_fv': res['pixels_fv'], 'area_ha': res['area_ha'],
-                'segundos': round(dt, 1)})
-
-            remaining = n_total - i
-            avg = sum(t_proc) / len(t_proc)
-            if res['n_patches_fv']:
-                log.info(f'     → FV: {res["n_patches_fv"]} pedazinhos | '
-                         f'{res["pixels_fv"]:,} px | {res["area_ha"]:.2f} ha | '
-                         f'{dt:.1f}s | {out_path.name}'.replace(',', ' '))
+            if staging_dir is not None:
+                log.info(f'──── Lote {k + 1}/{n_lotes}: aguardando cópia HD → SSD '
+                         f'({len(lote)} imagens) ...')
+                t_copy = time.time()
+                local_paths = fut.result()       # espera cópia deste lote
+                log.info(f'     cópia pronta ({time.time() - t_copy:.1f}s de espera)')
+                fut = start_copy(executor, k + 1)   # pré-carrega o próximo lote
+                pred_dir = lote_dir(k) / 'pred'
+                pred_dir.mkdir(parents=True, exist_ok=True)
             else:
-                log.info(f'     → sem FV ({res["n_empty"]} pedazinhos vazios) | {dt:.1f}s')
-            log.info(f'     progresso: {i}/{n_total} | ok {stats["ok"]} | sem FV {stats["sem_fv"]} '
-                     f'| erro {stats["erro"]} | pulados {stats["pulado"]} | '
-                     f'média {avg:.1f}s/img | faltam {remaining} | ETA ≈ {_fmt_time(avg * remaining)}')
+                log.info(f'──── Lote {k + 1}/{n_lotes} ({len(lote)} imagens)')
+                local_paths = lote
+                pred_dir = output_dir
+
+            for src, local in zip(lote, local_paths):
+                prefix = f'[{pos[src.name]:>{width}}/{n_total}]'
+                out_local = pred_dir / f'{src.stem}_pred.tif'
+                out_final = output_dir / out_local.name
+                for o in {out_local, out_final}:
+                    if o.exists():
+                        o.unlink()   # saída parcial de execução interrompida
+
+                t0 = time.time()
+                try:
+                    res = predict_one_tif(model, local, out_local, batch_size, threshold,
+                                          overlap, min_pixels, prefix)
+                    if out_local.exists() and out_local != out_final:
+                        shutil.move(str(out_local), str(out_final))   # SSD → HD
+                except Exception as exc:
+                    dt = time.time() - t0
+                    log.error(f'     ✗ ERRO em {src.name}: {exc}')
+                    stats['erro'] += 1
+                    lote_stats['erro'] += 1
+                    _append_progress(progress_path, {
+                        'imagem': src.name, 'status': 'erro', 'n_patches': '',
+                        'n_patches_fv': '', 'pixels_fv': '', 'area_ha': '',
+                        'segundos': round(dt, 1)})
+                    for o in {out_local, out_final}:
+                        if o.exists():
+                            o.unlink()
+                    continue
+
+                dt = time.time() - t0
+                n_processed += 1
+                status = 'ok' if res['n_patches_fv'] else 'sem_fv'
+                stats[status] += 1
+                lote_stats[status] += 1
+                lote_stats['ha'] += res['area_ha']
+                total_ha += res['area_ha']
+
+                # grade: bounds da imagem + bounds dos pedaços FV
+                if src.name in already:
+                    img_feats = [f for f in img_feats if f['properties']['imagem'] != src.name]
+                    fv_feats = [f for f in fv_feats if f['properties']['imagem'] != src.name]
+                img_feats.append(_bbox_feature(res['img_bounds'], {
+                    'imagem': src.name, 'status': status,
+                    'n_patches': res['n_patches'], 'n_patches_fv': res['n_patches_fv'],
+                    'pixels_fv': res['pixels_fv'], 'area_ha': res['area_ha'],
+                }))
+                fv_feats.extend(res['fv_features'])
+                already.add(src.name)
+                _write_geojson(grid_img_path, img_feats)
+                _write_geojson(grid_fv_path, fv_feats)
+                _append_progress(progress_path, {
+                    'imagem': src.name, 'status': status,
+                    'n_patches': res['n_patches'], 'n_patches_fv': res['n_patches_fv'],
+                    'pixels_fv': res['pixels_fv'], 'area_ha': res['area_ha'],
+                    'segundos': round(dt, 1)})
+
+                if res['n_patches_fv']:
+                    log.info(f'     → FV: {res["n_patches_fv"]} pedazinhos | '
+                             f'{res["pixels_fv"]:,} px | {res["area_ha"]:.2f} ha | '
+                             f'{dt:.1f}s | {out_final.name}'.replace(',', ' '))
+                else:
+                    log.info(f'     → sem FV ({res["n_empty"]} pedazinhos vazios) | {dt:.1f}s')
+
+            # fim do lote: limpa SSD e informa
+            if staging_dir is not None:
+                shutil.rmtree(lote_dir(k), ignore_errors=True)
+
+            feitos = stats['ok'] + stats['sem_fv'] + stats['erro'] + stats['pulado']
+            remaining = n_total - feitos
+            per_img = (time.time() - t_start) / max(n_processed, 1)   # inclui cópia/espera
+            dt_lote = time.time() - t_lote
+            msg = (f'{len(lote)} imagens | {lote_stats["ok"]} com FV | '
+                   f'{lote_stats["sem_fv"]} sem FV | {lote_stats["erro"]} erro | '
+                   f'{lote_stats["ha"]:.2f} ha | {_fmt_time(dt_lote)}')
+            log.info('═' * 70)
+            log.info(f'  LOTE {k + 1}/{n_lotes} CONCLUÍDO — {msg}')
+            log.info(f'  total: {feitos}/{n_total} imagens | com FV {stats["ok"]} | '
+                     f'sem FV {stats["sem_fv"]} | erro {stats["erro"]} | '
+                     f'área acumulada {total_ha:.2f} ha | faltam {remaining} | '
+                     f'ETA ≈ {_fmt_time(per_img * remaining)}')
+            log.info('═' * 70)
+            if notify:
+                _notify(f'FV predict — lote {k + 1}/{n_lotes}',
+                        f'{msg}\n{feitos}/{n_total} imagens | ETA ≈ {_fmt_time(per_img * remaining)}')
     except KeyboardInterrupt:
         log.warning('Interrompido pelo usuário — progresso salvo; rode de novo para retomar.')
     finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+        if staging_dir is not None:
+            for old in staging_dir.glob('lote_*'):
+                shutil.rmtree(old, ignore_errors=True)
         _write_gpkg(gpkg_path, {'imagens': img_feats, 'patches_fv': fv_feats})
 
     log.info('=' * 60)
@@ -927,6 +1043,14 @@ def collect_params() -> dict:
         p['overlap'] = ask('Sobreposição entre pedaços (px)', 32, int)
         p['min_pixels'] = ask('Mínimo de pixels FV por pedaço', 20, int)
         p['batch_size'] = ask('Batch size', 8, int)
+        use_ssd = ask('Copiar lotes para SSD temporário antes do predict? (s/n)', 's')
+        if use_ssd.lower().startswith('s'):
+            p['staging_dir'] = Path(ask('Pasta temporária no SSD', DEFAULT_STAGING)).expanduser()
+            p['lote_size'] = ask('Imagens por lote', 10, int)
+        else:
+            p['staging_dir'] = None
+            p['lote_size'] = ask('Imagens por lote (só para o resumo)', 10, int)
+        p['notify'] = ask('Notificação desktop (notify-send) por lote? (s/n)', 'n').lower().startswith('s')
         if not 0 <= p['overlap'] < PATCH_SIZE:
             raise ValueError(f'overlap deve estar em [0, {PATCH_SIZE})')
     else:
@@ -945,6 +1069,7 @@ def collect_params() -> dict:
 DEFAULT_MODEL = 'V_1/best_5L_unet_resnet50_20261127_2149_v4.keras'
 DEFAULT_TIF_DIR = '~/almacen/db_images/tif_planet_2025'
 DEFAULT_TIF_OUT = '~/almacen/db_images/predict_fv_tif_2025'
+DEFAULT_STAGING = '/Dados/db_image_tmp'
 
 
 def main():
@@ -964,7 +1089,9 @@ def main():
 
     if p['input_format'] == 'tif':
         predict_tif(model, p['input_dir'], p['output_dir'], p['batch_size'],
-                    p['threshold'], p['overlap'], p['min_pixels'], p['pattern'])
+                    p['threshold'], p['overlap'], p['min_pixels'], p['pattern'],
+                    staging_dir=p['staging_dir'], lote_size=p['lote_size'],
+                    notify=p['notify'])
     else:
         common = dict(
             model          = model,
