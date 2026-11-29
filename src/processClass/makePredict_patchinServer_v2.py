@@ -3,20 +3,32 @@
 """
 Inferência local — Fotovoltaica (Planet NICFI)
 ================================================
-Roda predição sobre patches 256×256×8 gerados por:
-  • download_dataset_predict_fotovoltaica.py  →  --input-format npy
-  • convert_npy_to_tfrecord_fotovoltaica.py   →  --input-format tfrecord
+Parâmetros são pedidos interativamente via input() (Enter = valor padrão).
+Rode dentro de tmux/screen, pois o processo é longo:
 
-Uso:
-  python makePredict_patchinServer_v2.py \\
-      --model-path  /modelos/best_unet_resnet50_20260430_0257.keras \\
-      --input-dir   /dados/dataset_fotovoltaica_npy \\
-      --input-format npy \\
-      --output-dir  /dados/predict_fotovoltaica \\
-      --threshold   0.5 \\
-      --batch-size  8
+  cd src/processClass
+  python makePredict_patchinServer_v2.py
 
-Saída por patch:
+Formatos de entrada:
+  • tif          → GeoTIFFs 5 bandas Int16 (blue, green, red, pvi, pvpi ×10000)
+                   gerados por export_mosaicTIF_GEEtoDrive.py
+                   (padrão: ~/almacen/db_images/tif_planet_2025)
+  • npy          → patches de download_dataset_predict_fotovoltaica.py
+  • tfrecord     → patches de convert_npy_to_tfrecord_fotovoltaica.py
+  • gee-tfrecord → patches de download_predict_as_tfrecord_fv.py
+
+Modelo padrão: models/V_1/best_5L_unet_resnet50_20261127_2149_v4.keras
+  (menor val_loss 0.2508 e maior val_dice 0.7903 entre os 3 modelos de V_1)
+
+Saída do modo tif (em <output-dir>):
+  <nome>_pred.tif         → uint8 binário (1 = FV), só para imagens com FV;
+                            apenas os pedaços FV são gravados (sparse, deflate)
+  grade_imagens.geojson   → bounds de cada TIF processado (EPSG:4326)
+  grade_patches_fv.geojson→ bounds de cada pedaço 256×256 com FV (EPSG:4326)
+  grade_predict_fv.gpkg   → as duas camadas acima (se geopandas disponível)
+  progresso.csv           → status por imagem (usado para retomar)
+
+Saída dos modos npy/tfrecord (por patch):
   <output-dir>/<region_id>/<year>/patch_r<row>_c<col>_pred.npy   →  (256,256) float32 [0,1]
   <output-dir>/<region_id>/<year>/patch_r<row>_c<col>_pred.json  →  metadados + params
 """
@@ -24,6 +36,7 @@ Saída por patch:
 import sys
 import os
 import json
+import time
 import logging
 import argparse
 import numpy as np
@@ -546,63 +559,429 @@ def predict_gee_tfrecord(model, input_dir: Path, output_dir: Path,
     log.info(f'[GEE-TFRecord] Predições salvas: {total_saved}')
 
 # ==============================================================================
-# 8. PIPELINE PRINCIPAL
+# 7c. MODO TIF — corta GeoTIFF em pedaços, prediz e junta só os pedaços FV
 # ==============================================================================
 
-def main():
-    parser = argparse.ArgumentParser(
-        description='Inferência UNet fotovoltaica sobre patches locais')
-    parser.add_argument('--model-path',   type=Path, required=True,
-                        help='Caminho para o arquivo .keras do modelo treinado')
-    parser.add_argument('--input-dir',    type=Path, required=True,
-                        help='Diretório raiz dos patches (NPY ou TFRecord)')
-    parser.add_argument('--input-format',
-                        choices=['npy', 'tfrecord', 'gee-tfrecord'], default='npy',
-                        help='Formato dos patches: npy | tfrecord | gee-tfrecord (padrão: npy)')
-    parser.add_argument('--output-dir',   type=Path, required=True,
-                        help='Diretório de saída das predições')
-    parser.add_argument('--threshold',    type=float, default=0.5,
-                        help='Limiar de binarização salvo nos metadados (padrão: 0.5)')
-    parser.add_argument('--batch-size',   type=int, default=8,
-                        help='Patches por batch de inferência (padrão: 8)')
-    parser.add_argument('--years',        type=int, nargs='+', default=None,
-                        help='Anos a processar (padrão: todos)')
-    parser.add_argument('--regions',      type=str, nargs='+', default=None,
-                        help='IDs de região a processar (padrão: todos)')
-    args = parser.parse_args()
+PROGRESS_FIELDS = ['imagem', 'status', 'n_patches', 'n_patches_fv',
+                   'pixels_fv', 'area_ha', 'segundos']
+
+
+def _fmt_time(seconds: float) -> str:
+    seconds = int(seconds)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f'{h}h{m:02d}m' if h else f'{m}m{s:02d}s'
+
+
+def _window_starts(length: int, size: int, stride: int) -> list:
+    """Posições iniciais das janelas cobrindo [0, length); última janela encosta na borda."""
+    if length <= size:
+        return [0]
+    starts = list(range(0, length - size + 1, stride))
+    if starts[-1] + size < length:
+        starts.append(length - size)
+    return starts
+
+
+def _bbox_feature(bounds_4326, props: dict) -> dict:
+    xmin, ymin, xmax, ymax = bounds_4326
+    return {
+        'type': 'Feature',
+        'properties': props,
+        'geometry': {
+            'type': 'Polygon',
+            'coordinates': [[[xmin, ymin], [xmax, ymin], [xmax, ymax],
+                             [xmin, ymax], [xmin, ymin]]],
+        },
+    }
+
+
+def _load_geojson_features(path: Path) -> list:
+    if path.exists():
+        try:
+            return json.loads(path.read_text(encoding='utf-8')).get('features', [])
+        except Exception as exc:
+            log.warning(f'Não foi possível ler {path.name} ({exc}) — recomeçando a grade.')
+    return []
+
+
+def _write_geojson(path: Path, features: list):
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'type': 'FeatureCollection', 'features': features},
+                              ensure_ascii=False), encoding='utf-8')
+    tmp.replace(path)   # escrita atômica — não corrompe se o processo cair
+
+
+def _write_gpkg(gpkg_path: Path, layers: dict):
+    try:
+        import geopandas as gpd
+    except ImportError:
+        log.info('geopandas não instalado — grade salva apenas em GeoJSON.')
+        return
+    for layer, feats in layers.items():
+        if not feats:
+            continue
+        gdf = gpd.GeoDataFrame.from_features(feats, crs='EPSG:4326')
+        gdf.to_file(gpkg_path, layer=layer, driver='GPKG')
+    log.info(f'GeoPackage: {gpkg_path}')
+
+
+def _load_progress(path: Path) -> dict:
+    import csv
+    done = {}
+    if path.exists():
+        with open(path, newline='', encoding='utf-8') as fh:
+            for row in csv.DictReader(fh):
+                done[row['imagem']] = row
+    return done
+
+
+def _append_progress(path: Path, row: dict):
+    import csv
+    new = not path.exists()
+    with open(path, 'a', newline='', encoding='utf-8') as fh:
+        w = csv.DictWriter(fh, fieldnames=PROGRESS_FIELDS)
+        if new:
+            w.writeheader()
+        w.writerow(row)
+
+
+def predict_one_tif(model, tif_path: Path, out_path: Path, batch_size: int,
+                    threshold: float, overlap: int, min_pixels: int,
+                    prefix: str):
+    """
+    Processa um GeoTIFF. Retorna dict com estatísticas e lista de features
+    (bounds EPSG:4326) dos pedaços com FV.
+    """
+    import rasterio
+    from rasterio.windows import Window, bounds as win_bounds
+    from rasterio.warp import transform_bounds
+
+    stride = PATCH_SIZE - overlap
+    with rasterio.open(tif_path) as src:
+        if src.count < N_BANDS:
+            raise ValueError(f'{src.count} bandas (esperado {N_BANDS})')
+        H, W = src.height, src.width
+        crs, transform = src.crs, src.transform
+        img_bounds = transform_bounds(crs, 'EPSG:4326', *src.bounds)
+
+        rows = _window_starts(H, PATCH_SIZE, stride)
+        cols = _window_starts(W, PATCH_SIZE, stride)
+        windows = [(r, c) for r in rows for c in cols]
+        n_total = len(windows)
+        area_km2 = abs(transform.a * transform.e) * H * W / 1e6
+        log.info(f'{prefix} imagem: {tif_path.name} | {n_total} pedazinhos '
+                 f'({len(rows)}x{len(cols)}) | {W}x{H} px | ~{area_km2:.1f} km²')
+
+        profile = {
+            'driver': 'GTiff', 'dtype': 'uint8', 'count': 1,
+            'width': W, 'height': H, 'crs': crs, 'transform': transform,
+            'compress': 'deflate', 'tiled': True,
+            'blockxsize': 256, 'blockysize': 256,
+            'sparse_ok': True, 'BIGTIFF': 'IF_SAFER',
+        }
+        dst = None
+        fv_patches = []
+        n_empty = 0
+
+        def flush(batch_arr, batch_rc):
+            nonlocal dst
+            preds = model(np.stack(batch_arr), training=False)
+            preds = np.asarray(preds, dtype=np.float32)[..., 0]
+            for pred, (r, c) in zip(preds, batch_rc):
+                h = min(PATCH_SIZE, H - r)
+                w = min(PATCH_SIZE, W - c)
+                mask = (pred[:h, :w] >= threshold).astype(np.uint8)
+                n_fv = int(mask.sum())
+                if n_fv < min_pixels:
+                    continue
+                if dst is None:   # cria saída só quando aparece o 1º pedaço FV
+                    dst = rasterio.open(out_path, 'w+', **profile)
+                win = Window(c, r, w, h)
+                prev = dst.read(1, window=win)       # sobreposição → máximo
+                dst.write(np.maximum(prev, mask), 1, window=win)
+                b = transform_bounds(crs, 'EPSG:4326', *win_bounds(win, transform))
+                fv_patches.append(_bbox_feature(b, {
+                    'imagem': tif_path.name, 'row': r, 'col': c,
+                    'pixels_fv': n_fv, 'prob_max': round(float(pred[:h, :w].max()), 4),
+                }))
+
+        batch_arr, batch_rc = [], []
+        for r, c in tqdm(windows, desc='     predict', unit='patch',
+                         leave=False, ncols=90):
+            arr = src.read(indexes=list(range(1, N_BANDS + 1)),
+                           window=Window(c, r, PATCH_SIZE, PATCH_SIZE),
+                           boundless=True, fill_value=0)   # (C,256,256), pad zeros
+            if not arr.any():          # pedaço vazio/nodata — pula
+                n_empty += 1
+                continue
+            batch_arr.append(np.transpose(arr, (1, 2, 0)).astype(np.float32) / NORM_FACTOR)
+            batch_rc.append((r, c))
+            if len(batch_arr) == batch_size:
+                flush(batch_arr, batch_rc)
+                batch_arr, batch_rc = [], []
+        if batch_arr:
+            flush(batch_arr, batch_rc)
+
+    # Total de pixels FV na imagem juntada (sem contagem dupla da sobreposição)
+    pixels_fv = 0
+    if dst is not None:
+        for _, win in dst.block_windows(1):
+            pixels_fv += int(dst.read(1, window=win).sum())
+        dst.close()
+
+    # Área real: EPSG:3857 infla área por 1/cos²(lat) — corrige pela latitude central
+    lat_c = np.deg2rad((img_bounds[1] + img_bounds[3]) / 2)
+    px_area_m2 = abs(transform.a * transform.e)
+    if crs and crs.to_epsg() == 3857:
+        px_area_m2 *= np.cos(lat_c) ** 2
+    area_ha = pixels_fv * px_area_m2 / 1e4
+
+    return {
+        'n_patches': n_total, 'n_empty': n_empty,
+        'n_patches_fv': len(fv_patches), 'pixels_fv': pixels_fv,
+        'area_ha': round(area_ha, 3), 'img_bounds': img_bounds,
+        'fv_features': fv_patches,
+    }
+
+
+def predict_tif(model, input_dir: Path, output_dir: Path, batch_size: int,
+                threshold: float, overlap: int, min_pixels: int,
+                pattern: str):
+    tifs = sorted(input_dir.rglob(pattern))
+    tifs = [p for p in tifs if not p.name.endswith('_pred.tif')]
+    if not tifs:
+        log.warning(f'Nenhum TIF encontrado em {input_dir} com padrão "{pattern}"')
+        return
+
+    progress_path = output_dir / 'progresso.csv'
+    grid_img_path = output_dir / 'grade_imagens.geojson'
+    grid_fv_path = output_dir / 'grade_patches_fv.geojson'
+    gpkg_path = output_dir / 'grade_predict_fv.gpkg'
+
+    done = _load_progress(progress_path)
+    img_feats = _load_geojson_features(grid_img_path)
+    fv_feats = _load_geojson_features(grid_fv_path)
+    already = {f['properties']['imagem'] for f in img_feats}
+
+    n_total = len(tifs)
+    n_resume = sum(1 for p in tifs if done.get(p.name, {}).get('status') in ('ok', 'sem_fv'))
+    log.info(f'[TIF] {n_total} imagens encontradas | {n_resume} já processadas (resume) '
+             f'| {n_total - n_resume} a processar')
+
+    stats = {'ok': 0, 'sem_fv': 0, 'erro': 0, 'pulado': 0}
+    total_ha = 0.0
+    t_proc = []
+    t_start = time.time()
+
+    try:
+        for i, tif in enumerate(tifs, 1):
+            prefix = f'[{i:>{len(str(n_total))}}/{n_total}]'
+            prev = done.get(tif.name)
+            if prev and prev.get('status') in ('ok', 'sem_fv'):
+                stats['pulado'] += 1
+                total_ha += float(prev.get('area_ha') or 0)
+                continue
+
+            out_path = output_dir / f'{tif.stem}_pred.tif'
+            if out_path.exists():
+                out_path.unlink()   # saída parcial de execução interrompida
+            t0 = time.time()
+            try:
+                res = predict_one_tif(model, tif, out_path, batch_size, threshold,
+                                      overlap, min_pixels, prefix)
+            except Exception as exc:
+                dt = time.time() - t0
+                log.error(f'     ✗ ERRO em {tif.name}: {exc}')
+                stats['erro'] += 1
+                _append_progress(progress_path, {
+                    'imagem': tif.name, 'status': 'erro', 'n_patches': '',
+                    'n_patches_fv': '', 'pixels_fv': '', 'area_ha': '',
+                    'segundos': round(dt, 1)})
+                if out_path.exists():
+                    out_path.unlink()
+                continue
+
+            dt = time.time() - t0
+            t_proc.append(dt)
+            status = 'ok' if res['n_patches_fv'] else 'sem_fv'
+            stats[status] += 1
+            total_ha += res['area_ha']
+
+            # grade: bounds da imagem + bounds dos pedaços FV
+            if tif.name in already:
+                img_feats = [f for f in img_feats if f['properties']['imagem'] != tif.name]
+                fv_feats = [f for f in fv_feats if f['properties']['imagem'] != tif.name]
+            img_feats.append(_bbox_feature(res['img_bounds'], {
+                'imagem': tif.name, 'status': status,
+                'n_patches': res['n_patches'], 'n_patches_fv': res['n_patches_fv'],
+                'pixels_fv': res['pixels_fv'], 'area_ha': res['area_ha'],
+            }))
+            fv_feats.extend(res['fv_features'])
+            already.add(tif.name)
+            _write_geojson(grid_img_path, img_feats)
+            _write_geojson(grid_fv_path, fv_feats)
+            _append_progress(progress_path, {
+                'imagem': tif.name, 'status': status,
+                'n_patches': res['n_patches'], 'n_patches_fv': res['n_patches_fv'],
+                'pixels_fv': res['pixels_fv'], 'area_ha': res['area_ha'],
+                'segundos': round(dt, 1)})
+
+            remaining = n_total - i
+            avg = sum(t_proc) / len(t_proc)
+            if res['n_patches_fv']:
+                log.info(f'     → FV: {res["n_patches_fv"]} pedazinhos | '
+                         f'{res["pixels_fv"]:,} px | {res["area_ha"]:.2f} ha | '
+                         f'{dt:.1f}s | {out_path.name}'.replace(',', ' '))
+            else:
+                log.info(f'     → sem FV ({res["n_empty"]} pedazinhos vazios) | {dt:.1f}s')
+            log.info(f'     progresso: {i}/{n_total} | ok {stats["ok"]} | sem FV {stats["sem_fv"]} '
+                     f'| erro {stats["erro"]} | pulados {stats["pulado"]} | '
+                     f'média {avg:.1f}s/img | faltam {remaining} | ETA ≈ {_fmt_time(avg * remaining)}')
+    except KeyboardInterrupt:
+        log.warning('Interrompido pelo usuário — progresso salvo; rode de novo para retomar.')
+    finally:
+        _write_gpkg(gpkg_path, {'imagens': img_feats, 'patches_fv': fv_feats})
 
     log.info('=' * 60)
-    log.info(f'Modelo      : {args.model_path}')
-    log.info(f'Entrada     : {args.input_dir}  [{args.input_format}]')
-    log.info(f'Saída       : {args.output_dir}')
-    log.info(f'Threshold   : {args.threshold}')
-    log.info(f'Batch size  : {args.batch_size}')
-    log.info(f'Anos        : {args.years or "todos"}')
-    log.info(f'Regiões     : {args.regions or "todas"}')
+    log.info(f'[TIF] Resumo — {n_total} imagens | tempo {_fmt_time(time.time() - t_start)}')
+    log.info(f'  com FV: {stats["ok"]} | sem FV: {stats["sem_fv"]} | erro: {stats["erro"]} '
+             f'| pulados (resume): {stats["pulado"]}')
+    log.info(f'  área FV total (todas as imagens processadas): {total_ha:,.2f} ha'.replace(',', ' '))
+    log.info(f'  pedaços FV na grade: {len(fv_feats)}')
+    log.info(f'  grade imagens : {grid_img_path}')
+    log.info(f'  grade FV      : {grid_fv_path}')
+    log.info(f'  progresso     : {progress_path}')
     log.info('=' * 60)
+
+# ==============================================================================
+# 8. PARÂMETROS INTERATIVOS
+# ==============================================================================
+
+def ask(prompt: str, default=None, cast=str):
+    """Pergunta no terminal; Enter aceita o padrão."""
+    shown = '' if default is None else f' [{default}]'
+    while True:
+        raw = input(f'  {prompt}{shown}: ').strip()
+        if not raw:
+            if default is None:
+                print('    → obrigatório')
+                continue
+            return default
+        try:
+            return cast(raw)
+        except ValueError:
+            print(f'    → valor inválido para {cast.__name__}')
+
+
+def ask_list(prompt: str, cast=str):
+    """Lista separada por espaço; Enter = todos (None)."""
+    while True:
+        raw = input(f'  {prompt} [todos]: ').strip()
+        if not raw:
+            return None
+        try:
+            return [cast(x) for x in raw.replace(',', ' ').split()]
+        except ValueError:
+            print('    → valor inválido')
+
+
+def ask_choice(prompt: str, options: list, default_idx: int = 0) -> str:
+    print(f'  {prompt}')
+    for k, opt in enumerate(options, 1):
+        mark = ' (padrão)' if k - 1 == default_idx else ''
+        print(f'    {k}) {opt}{mark}')
+    while True:
+        raw = input(f'  escolha [{default_idx + 1}]: ').strip()
+        if not raw:
+            return options[default_idx]
+        if raw.isdigit() and 1 <= int(raw) <= len(options):
+            return options[int(raw) - 1]
+        if raw in options:
+            return raw
+        print('    → opção inválida')
+
+
+def collect_params() -> dict:
+    models_dir = _HERE.parent / 'models'
+    candidates = sorted(models_dir.rglob('*.keras'))
+    labels = [str(p.relative_to(models_dir)) for p in candidates]
+    default_idx = next((k for k, l in enumerate(labels) if l == DEFAULT_MODEL), 0)
+
+    print('\n' + '=' * 60)
+    print(' Inferência UNet fotovoltaica — parâmetros (Enter = padrão)')
+    print('=' * 60)
+    if labels:
+        model_path = models_dir / ask_choice('Modelo:', labels, default_idx)
+    else:
+        model_path = Path(ask('Caminho do modelo .keras'))
+
+    fmt = ask_choice('Formato de entrada:', ['tif', 'npy', 'tfrecord', 'gee-tfrecord'], 0)
+    p = {'model_path': model_path, 'input_format': fmt}
+
+    if fmt == 'tif':
+        p['input_dir'] = Path(ask('Pasta dos TIFs', DEFAULT_TIF_DIR)).expanduser()
+        p['pattern'] = ask('Padrão dos arquivos (glob)', '*.tif')
+        p['output_dir'] = Path(ask('Pasta de saída', DEFAULT_TIF_OUT)).expanduser()
+        p['threshold'] = ask('Threshold (prob ≥ → FV)', 0.5, float)
+        p['overlap'] = ask('Sobreposição entre pedaços (px)', 32, int)
+        p['min_pixels'] = ask('Mínimo de pixels FV por pedaço', 20, int)
+        p['batch_size'] = ask('Batch size', 8, int)
+        if not 0 <= p['overlap'] < PATCH_SIZE:
+            raise ValueError(f'overlap deve estar em [0, {PATCH_SIZE})')
+    else:
+        p['input_dir'] = Path(ask('Pasta de entrada')).expanduser()
+        p['output_dir'] = Path(ask('Pasta de saída')).expanduser()
+        p['threshold'] = ask('Threshold (salvo nos metadados)', 0.5, float)
+        p['batch_size'] = ask('Batch size', 8, int)
+        p['years'] = ask_list('Anos (ex: 2024 2025)', int)
+        p['regions'] = ask_list('IDs de região')
+    return p
+
+# ==============================================================================
+# 9. PIPELINE PRINCIPAL
+# ==============================================================================
+
+DEFAULT_MODEL = 'V_1/best_5L_unet_resnet50_20261127_2149_v4.keras'
+DEFAULT_TIF_DIR = '~/almacen/db_images/tif_planet_2025'
+DEFAULT_TIF_OUT = '~/almacen/db_images/predict_fv_tif_2025'
+
+
+def main():
+    p = collect_params()
+
+    log.info('=' * 60)
+    for k, v in p.items():
+        log.info(f'{k:<13}: {v if v is not None else "todos"}')
+    log.info('=' * 60)
+    if input('  Confirmar e iniciar? [S/n]: ').strip().lower() in ('n', 'nao', 'não'):
+        log.info('Cancelado.')
+        return
 
     setup_device()
-    path_model = os.path.join(pathparent, str(args.model_path))
-    model = load_model(path_model)
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    model = load_model(str(p['model_path']))
+    p['output_dir'].mkdir(parents=True, exist_ok=True)
 
-    common = dict(
-        model          = model,
-        input_dir      = args.input_dir,
-        output_dir     = args.output_dir,
-        batch_size     = args.batch_size,
-        threshold      = args.threshold,
-        filter_years   = args.years,
-        filter_regions = args.regions,
-        model_path     = path_model, # str(args.model_path)
-    )
-
-    if args.input_format == 'npy':
-        predict_npy(**common)
-    elif args.input_format == 'tfrecord':
-        predict_tfrecord(**common)
+    if p['input_format'] == 'tif':
+        predict_tif(model, p['input_dir'], p['output_dir'], p['batch_size'],
+                    p['threshold'], p['overlap'], p['min_pixels'], p['pattern'])
     else:
-        predict_gee_tfrecord(**common)
+        common = dict(
+            model          = model,
+            input_dir      = p['input_dir'],
+            output_dir     = p['output_dir'],
+            batch_size     = p['batch_size'],
+            threshold      = p['threshold'],
+            filter_years   = p['years'],
+            filter_regions = p['regions'],
+            model_path     = str(p['model_path']),
+        )
+        if p['input_format'] == 'npy':
+            predict_npy(**common)
+        elif p['input_format'] == 'tfrecord':
+            predict_tfrecord(**common)
+        else:
+            predict_gee_tfrecord(**common)
 
     log.info(f'Concluído. Log: {LOG_FILE.resolve()}')
 
