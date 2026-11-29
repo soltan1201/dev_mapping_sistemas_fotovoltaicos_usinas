@@ -1031,6 +1031,25 @@ def ask(prompt: str, default=None, cast=str):
             print(f'    → valor inválido para {cast.__name__}')
 
 
+def ask_dir(prompt: str, default: str, must_exist: bool = False) -> Path:
+    """Pede uma pasta e testa na hora se existe/é gravável; pergunta de novo se falhar."""
+    while True:
+        d = Path(ask(prompt, default)).expanduser().resolve()
+        try:
+            if must_exist:
+                if not d.is_dir():
+                    raise FileNotFoundError(f'pasta não existe: {d}')
+            else:
+                d.mkdir(parents=True, exist_ok=True)
+                probe = d / '.teste_escrita'
+                probe.write_text('ok')
+                probe.unlink()
+            return d
+        except Exception as exc:
+            print(f'    → não dá para usar {d}: {exc}')
+            print('      (dica: use um caminho dentro de /home/superusuario/...)')
+
+
 def ask_list(prompt: str, cast=str):
     """Lista separada por espaço; Enter = todos (None)."""
     while True:
@@ -1077,16 +1096,16 @@ def collect_params() -> dict:
     p = {'model_path': model_path, 'input_format': fmt}
 
     if fmt == 'tif':
-        p['input_dir'] = Path(ask('Pasta dos TIFs', DEFAULT_TIF_DIR)).expanduser()
+        p['input_dir'] = ask_dir('Pasta dos TIFs', DEFAULT_TIF_DIR, must_exist=True)
         p['pattern'] = ask('Padrão dos arquivos (glob)', '*.tif')
-        p['output_dir'] = Path(ask('Pasta de saída', DEFAULT_TIF_OUT)).expanduser()
+        p['output_dir'] = ask_dir('Pasta de saída', DEFAULT_TIF_OUT)
         p['threshold'] = ask('Threshold (prob ≥ → FV)', 0.5, float)
         p['overlap'] = ask('Sobreposição entre pedaços (px)', 32, int)
         p['min_pixels'] = ask('Mínimo de pixels FV por pedaço', 20, int)
         p['batch_size'] = ask('Batch size', 8, int)
         use_ssd = ask('Copiar lotes para SSD temporário antes do predict? (s/n)', 's')
         if use_ssd.lower().startswith('s'):
-            p['staging_dir'] = Path(ask('Pasta temporária no SSD', DEFAULT_STAGING)).expanduser()
+            p['staging_dir'] = ask_dir('Pasta temporária no SSD', DEFAULT_STAGING)
             p['lote_size'] = ask('Imagens por lote', 10, int)
         else:
             p['staging_dir'] = None
