@@ -8,7 +8,9 @@ com FV que ainda faltam no Drive, em batches pequenos (limite de cota do Drive).
 
 Fluxo por batch (conta com permissão no NICFI, ~100 GB de Drive):
   1. Roda este script → submete até N grades da lista de faltantes.
-  2. (opcional) aguarda as tasks terminarem e mostra COMPLETED / FAILED.
+  2. Por padrão lança e sai (opcional: aguarda e mostra COMPLETED / FAILED).
+     Na próxima execução, se alguma task lançada por este script ainda estiver
+     READY/RUNNING, nada novo é lançado. Tasks de outros no projeto são ignoradas.
   3. Transfere os TIFs para a conta de destino
      (/content/drive/MyDrive/DS_FV_TIFs_scaled/PREDICT_V2).
   4. Apaga os TIFs desta conta e esvazia a lixeira do Drive.
@@ -39,6 +41,7 @@ import time
 import logging
 from datetime import datetime
 from pathlib import Path
+from collections.abc import Callable
 
 import ee
 
@@ -68,7 +71,7 @@ _LOG_DIR.mkdir(parents=True, exist_ok=True)
 # 3. PARÂMETROS (input)
 # ==============================================================================
 
-def ask(prompt: str, default, cast=str):
+def ask(prompt: str, default, cast: Callable = str):
     raw = input(f'{prompt} [{default}]: ').strip()
     if not raw:
         return default
@@ -92,11 +95,14 @@ print(' Export NICFI → Drive — grades rurais faltantes')
 print('=' * 60)
 DRIVE_FOLDER     = ask('Pasta no Drive (só o nome, sem subpastas)', 'FV_TRANSFER')
 YEAR             = ask('Ano do mosaico NICFI', 2025, int)
-IDS_FILE         = Path(ask('CSV com grades faltantes',
+IDS_FILE         = Path(ask('CSV com grades FALTANTES (não o inventário do servidor)',
                             str(_DADOS_DIR / 'missing_tifs_real.csv'))).expanduser()
+_invs            = sorted(_DADOS_DIR.glob('inventario_servidor_*.csv'))
+INV_FILE         = ask('Inventário do servidor p/ excluir o que já existe (vazio = nenhum)',
+                       str(_invs[-1]) if _invs else '')
+INV_FILE         = Path(INV_FILE).expanduser() if INV_FILE else None
 LIMIT            = ask('Máximo de grades neste batch', 50, int)
-MAX_ACTIVE_TASKS = ask('Máximo de tasks GEE ativas em paralelo', 50, int)
-WAIT             = ask_bool('Aguardar as tasks terminarem?', True)
+WAIT             = ask_bool('Aguardar as tasks terminarem? (n = lança e sai)', False)
 POLL_S           = ask('Intervalo de checagem (s)', 60, int) if WAIT else 60
 
 # ==============================================================================
@@ -121,8 +127,12 @@ dict_percentil = {
 # ==============================================================================
 # 5. INICIALIZAÇÃO EE
 # ==============================================================================
-projAccount = get_current_account()
-log.info(f'Projeto GEE: {projAccount}')
+try:
+    _conta_proj = get_current_account()
+except Exception:
+    _conta_proj = 'mapbiomas-brazil'
+projAccount = ask('Projeto GEE (as tasks aparecem nesse projeto no Code Editor)', 'mapbiomas-brazil')
+log.info(f'Projeto GEE: {projAccount}   (projeto da conta atual: {_conta_proj})')
 
 try:
     ee.Initialize(project=projAccount)
@@ -142,7 +152,12 @@ def load_ids_file(path: Path, year: int) -> list:
         sys.exit(1)
     entries, seen = [], set()
     with open(path, newline='', encoding='utf-8') as f:
-        for row in csv.DictReader(f):
+        reader = csv.DictReader(f)
+        if {'nome', 'bytes'} <= set(reader.fieldnames or []):
+            log.error(f'{path.name} é um INVENTÁRIO (TIFs que já existem), não a lista de faltantes.')
+            log.error('Use src/dados/missing_tifs_real.csv como CSV de faltantes.')
+            sys.exit(1)
+        for row in reader:
             rid = row['region_id'].strip()
             if row.get('year') and int(row['year']) != year:
                 continue
@@ -177,26 +192,54 @@ def task_states(task_ids: list) -> dict:
     return states
 
 
-def load_pending(year: int) -> list:
+def load_inventory_ids(path, year: int) -> set:
+    """region_id dos TIFs que já estão no servidor (inventario_servidor_*.csv)."""
+    if not path:
+        return set()
+    if not path.exists():
+        log.warning(f'Inventário não encontrado: {path} — nenhuma exclusão.')
+        return set()
+    with open(path, newline='', encoding='utf-8') as f:
+        ids = {r['region_id'].strip() for r in csv.DictReader(f)
+               if not r.get('year') or int(r['year']) == year}
+    log.info(f'Inventário do servidor: {len(ids)} grades já salvas — {path.name}')
+    return ids
+
+
+def load_pending(year: int):
+    """Retorna (pendentes, ativas_do_ultimo_batch).
+
+    ativas = tasks lançadas por ESTE script (logs faltantes_*) ainda em READY/RUNNING.
+    Tasks de outras pessoas no projeto são ignoradas.
+    """
     faltantes = load_ids_file(IDS_FILE, year)
+    no_servidor = load_inventory_ids(INV_FILE, year)
+    if no_servidor:
+        antes = len(faltantes)
+        faltantes = [g for g in faltantes if g['system_index'] not in no_servidor]
+        if antes != len(faltantes):
+            log.info(f'  {antes - len(faltantes)} já estão no servidor — removidas da fila')
     last      = load_batch_logs(year)
     if not last:
         log.info('Nenhum batch anterior registrado.')
-        return faltantes
+        return faltantes, []
 
     states = task_states(list(last.values()))
-    skip, retry = set(), 0
+    skip, ativas = set(), []
+    cnt = {}
     for rid, tid in last.items():
-        st = states.get(tid, {}).get('state', 'UNKNOWN')
-        if st in ('COMPLETED', 'READY', 'RUNNING'):
+        st = states.get(tid, {})
+        state = st.get('state', 'UNKNOWN')
+        cnt[state] = cnt.get(state, 0) + 1
+        if state in ('COMPLETED', 'READY', 'RUNNING'):
             skip.add(rid)
-        else:
-            retry += 1
-    log.info(f'Batches anteriores: {len(last)} grades — '
-             f'concluídas/ativas: {len(skip)}  |  falharam (voltam p/ fila): {retry}')
+        if state in ('READY', 'RUNNING'):
+            ativas.append((rid, state))
+    log.info(f'Tasks já lançadas por este script: {len(last)}  →  {cnt}')
+    log.info('  (FAILED / CANCELLED / UNKNOWN voltam para a fila)')
     pending = [g for g in faltantes if g['system_index'] not in skip]
     log.info(f'Pendentes: {len(pending)} de {len(faltantes)}')
-    return pending
+    return pending, ativas
 
 
 # ==============================================================================
@@ -241,23 +284,8 @@ def build_nicfi_mosaic(year: int, geometry) -> ee.Image:
             .addBands(pvpi))
 
 
-def count_active_tasks() -> int:
-    tasks = ee.data.getTaskList()
-    return sum(1 for t in tasks if t['state'] in ('RUNNING', 'READY'))
-
-
-def wait_for_task_slot(max_active: int, poll_s: int = 30):
-    while True:
-        active = count_active_tasks()
-        if active < max_active:
-            return
-        log.info(f'  {active} tarefas ativas — aguardando {poll_s}s…')
-        time.sleep(poll_s)
-
-
 def submit_task(region_id: str, geom, year: int) -> str:
     task_name = f'{region_id}_{year}'
-    wait_for_task_slot(MAX_ACTIVE_TASKS)
     image = build_nicfi_mosaic(year, geom)
     task = ee.batch.Export.image.toDrive(
         image          = image,
@@ -278,12 +306,19 @@ def submit_task(region_id: str, geom, year: int) -> str:
 
 def wait_batch(entries: list, poll_s: int):
     """Bloqueia até todas as tasks do batch saírem de READY/RUNNING."""
-    ids = [e['task_id'] for e in entries]
+    ids  = [e['task_id'] for e in entries]
+    num  = {e['task_id']: (i, e['task_name']) for i, e in enumerate(entries, 1)}
+    prev = {}
     while True:
         states = task_states(ids)
         cnt = {}
-        for st in states.values():
+        for tid, st in states.items():
             cnt[st['state']] = cnt.get(st['state'], 0) + 1
+            if prev.get(tid) != st['state']:
+                i, nome = num.get(tid, (0, tid))
+                extra = f"  {st.get('error_message', '')[:120]}" if st['state'] == 'FAILED' else ''
+                print(f'  [{i:3d}/{len(ids)}] {nome}  → {st["state"]}{extra}', flush=True)
+                prev[tid] = st['state']
         ativos = cnt.get('READY', 0) + cnt.get('RUNNING', 0)
         log.info(f'  status batch: {cnt}')
         if ativos == 0:
@@ -295,10 +330,11 @@ def wait_batch(entries: list, poll_s: int):
 # 8. PIPELINE PRINCIPAL
 # ==============================================================================
 
-def save_log(entries: list, year: int, stamp: str):
+def save_log(entries: list, year: int, stamp: str, quiet: bool = False):
     log_path = _LOG_DIR / f'faltantes_{year}_{stamp}.json'
     log_path.write_text(json.dumps(entries, indent=2, ensure_ascii=False), encoding='utf-8')
-    log.info(f'Log salvo: {log_path}')
+    if not quiet:
+        log.info(f'Log salvo: {log_path}')
 
 
 def main():
@@ -310,7 +346,14 @@ def main():
     log.info(f'Asset grade: {ASSET_GRADE_BR}')
     log.info('=' * 60)
 
-    pending = load_pending(YEAR)
+    pending, ativas = load_pending(YEAR)
+    if ativas:
+        log.info('=' * 60)
+        log.info(f'O batch anterior ainda tem {len(ativas)} task(s) ativa(s) — nada novo será lançado.')
+        for i, (rid, st) in enumerate(sorted(ativas), 1):
+            print(f'  [{i:3d}/{len(ativas)}] {rid}_{YEAR}  {st}')
+        log.info('Rode de novo quando terminarem.')
+        return
     batch   = pending[:LIMIT]
     if not batch:
         log.info('Nenhuma grade pendente. Pipeline concluído.')
@@ -331,13 +374,22 @@ def main():
     n_tasks = len(batch) - len(missing_geom)
     log.info(f'Submetendo {n_tasks} grade(s) — ano {YEAR}')
 
+    log.info(f'Acompanhe em: https://code.earthengine.google.com/tasks  (projeto {projAccount})')
+    log.info('-' * 60)
+
+    n = 0
     for grade in batch:
         region_id = grade['system_index']
         if region_id in missing_geom:
             continue
+        n += 1
+        print(f'[{n:3d}/{n_tasks}] enviando {region_id}_{YEAR}  qtd_fv={grade["quantidade"]} ...',
+              end=' ', flush=True)
         geom = grid_br.filter(ee.Filter.eq('system:index', region_id)).first().geometry()
         try:
             task_id = submit_task(region_id, geom, YEAR)
+            st = ee.data.getTaskStatus([task_id])[0].get('state', '?')
+            print(f'OK  task={task_id}  estado={st}', flush=True)
             entries.append({
                 'system_index': region_id,
                 'quantidade':   grade['quantidade'],
@@ -346,12 +398,11 @@ def main():
                 'task_id':      task_id,
                 'submitted_at': datetime.now().isoformat(timespec='seconds'),
             })
-            log.info(f'  ✓ [{len(entries)}/{n_tasks}] {region_id}  qtd_fv={grade["quantidade"]}  task={task_id}')
         except Exception as exc:
-            log.error(f'  Erro ao submeter {region_id}: {exc}')
-        # salva a cada 10 submissões: se o script cair, o progresso não se perde
-        if entries and len(entries) % 10 == 0:
-            save_log(entries, YEAR, stamp)
+            print(f'ERRO  {exc}', flush=True)
+            continue
+        # salva a cada envio: se o script cair, o progresso não se perde
+        save_log(entries, YEAR, stamp, quiet=True)
 
     if not entries:
         log.error('Nenhuma task submetida.')

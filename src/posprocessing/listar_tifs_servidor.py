@@ -29,7 +29,7 @@ def ask(prompt: str, default: str) -> str:
 
 def main():
     img_dir = Path(ask('Pasta dos TIFs no servidor',
-                       '/srv/almacen/db_images/PREDICT_V2')).expanduser()
+                       '/srv/almacen/db_images/tif_planet_2025')).expanduser()
     out_dir = Path(ask('Pasta de saída do CSV', str(img_dir))).expanduser()
 
     if not img_dir.is_dir():
