@@ -3,35 +3,38 @@
 """
 export_mosaicTIF_GEEtoDrive_rural.py
 =====================================
-Exporta mosaico Planet NICFI (5 bandas Int16) recortado pelas grades do grid
-BR que contêm pontos do asset fotovoltaic_rural.
+Exporta mosaico Planet NICFI (5 bandas Int16) recortado pelas grades rurais
+com FV que ainda faltam no Drive, em batches pequenos (limite de cota do Drive).
 
-PRÉ-REQUISITO: rodar setup_grades_rural.py --year <ano> uma vez antes.
-Isso gera:
-  - Asset GEE  : projects/mapbiomas-arida/energias/shp_grades_BR_fotovoltaic_rural
-  - JSON local : src/dados/log_rurais/grades_rural_all_<year>.json
+Fluxo por batch (conta com permissão no NICFI, ~100 GB de Drive):
+  1. Roda este script → submete até N grades da lista de faltantes.
+  2. (opcional) aguarda as tasks terminarem e mostra COMPLETED / FAILED.
+  3. Transfere os TIFs para a conta de destino
+     (/content/drive/MyDrive/DS_FV_TIFs_scaled/PREDICT_V2).
+  4. Apaga os TIFs desta conta e esvazia a lixeira do Drive.
+  5. Roda de novo → próximo batch.
 
-Assets GEE utilizados:
-  grades (pré-filtradas): projects/mapbiomas-arida/energias/shp_grades_BR_fotovoltaic_rural
-  nicfi                 : projects/planet-nicfi/assets/basemaps/americas
+IDs de grade:
+  - Lista de faltantes: src/dados/missing_tifs_real.csv
+    (colunas region_id, year, quantidade — ids ORIGINAIS da grade BR).
+  - Geometria vem de SHP_grades_BR_35pathces_AllBrV3 filtrada pelo id original.
+    NÃO usar shp_grades_BR_fotovoltaic_rural para buscar geometria por id:
+    esse asset foi renumerado no export (system:index 0..3214) e o filtro
+    pega a grade errada (ou nenhuma → "geometria nula").
 
 Controle de progresso:
-  - Universo lido do JSON local grades_rural_all_<year>.json (sem chamar GEE).
-  - Já submetidas identificadas pelos JSONs grades_rural_<year>_*.json em log_rurais/.
-  - Pendentes = universo - já submetidas (comparação só entre JSONs locais).
-  - Ao final do batch, salva grades_rural_<year>_<timestamp>.json com esta execução.
+  - Cada batch salva src/dados/log_rurais/faltantes_<ano>_<timestamp>.json
+    com region_id, task_name e task_id.
+  - Na próxima execução o status de cada task_id é consultado no GEE:
+    COMPLETED / READY / RUNNING  → pulada
+    FAILED / CANCELLED / ausente → volta para a fila
 
-Uso:
-  python export_mosaicTIF_GEEtoDrive_rural.py \\
-      --drive-folder fotovoltaica_rural_mosaicos \\
-      --year 2024 \\
-      --limit 100 \\
-      [--max-active-tasks 50]
+Parâmetros: pedidos via input() (Enter = valor padrão).
 """
 
 import sys
+import csv
 import json
-import argparse
 import time
 import logging
 from datetime import datetime
@@ -54,36 +57,52 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 # ==============================================================================
-# 2. ARGUMENTOS
+# 2. CAMINHOS
 # ==============================================================================
-_ap = argparse.ArgumentParser(
-    description='Exporta mosaico NICFI de grades rurais com FV para Google Drive')
-_ap.add_argument('--drive-folder', required=True,
-                 help='Pasta no Google Drive onde os TIFs serão salvos')
-_ap.add_argument('--year', type=int, default=2024,
-                 help='Ano do mosaico NICFI a exportar (padrão: 2024)')
-_ap.add_argument('--limit', type=int, default=100,
-                 help='Número máximo de grades a submeter neste batch (padrão: 100)')
-_ap.add_argument('--max-active-tasks', type=int, default=500,
-                 help='Máximo de tarefas GEE ativas em paralelo (padrão: 500)')
-_args = _ap.parse_args()
-
-DRIVE_FOLDER     = _args.drive_folder
-YEAR             = _args.year
-LIMIT            = _args.limit
-MAX_ACTIVE_TASKS = _args.max_active_tasks
-
-# ==============================================================================
-# 3. CAMINHOS
-# ==============================================================================
-_SCRIPT_DIR  = Path(__file__).resolve().parent
-_LOG_DIR     = _SCRIPT_DIR.parent / 'dados' / 'log_rurais'
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_DADOS_DIR  = _SCRIPT_DIR.parent / 'dados'
+_LOG_DIR    = _DADOS_DIR / 'log_rurais'
 _LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+# ==============================================================================
+# 3. PARÂMETROS (input)
+# ==============================================================================
+
+def ask(prompt: str, default, cast=str):
+    raw = input(f'{prompt} [{default}]: ').strip()
+    if not raw:
+        return default
+    try:
+        return cast(raw)
+    except ValueError:
+        log.warning(f'Valor inválido "{raw}" — usando padrão {default}')
+        return default
+
+
+def ask_bool(prompt: str, default: bool) -> bool:
+    d = 's' if default else 'n'
+    raw = input(f'{prompt} (s/n) [{d}]: ').strip().lower()
+    if not raw:
+        return default
+    return raw in ('s', 'sim', 'y', 'yes')
+
+
+print('=' * 60)
+print(' Export NICFI → Drive — grades rurais faltantes')
+print('=' * 60)
+DRIVE_FOLDER     = ask('Pasta no Drive (só o nome, sem subpastas)', 'FV_TRANSFER')
+YEAR             = ask('Ano do mosaico NICFI', 2025, int)
+IDS_FILE         = Path(ask('CSV com grades faltantes',
+                            str(_DADOS_DIR / 'missing_tifs_real.csv'))).expanduser()
+LIMIT            = ask('Máximo de grades neste batch', 50, int)
+MAX_ACTIVE_TASKS = ask('Máximo de tasks GEE ativas em paralelo', 50, int)
+WAIT             = ask_bool('Aguardar as tasks terminarem?', True)
+POLL_S           = ask('Intervalo de checagem (s)', 60, int) if WAIT else 60
 
 # ==============================================================================
 # 4. CONFIGURAÇÕES GEE
 # ==============================================================================
-ASSET_GRADE_FV = 'projects/mapbiomas-arida/energias/shp_grades_BR_fotovoltaic_rural'
+ASSET_GRADE_BR = 'projects/nexgenmap/SAD_MapBiomas/DL/SHP_grades_BR_35pathces_AllBrV3'
 ASSET_NICFI    = 'projects/planet-nicfi/assets/basemaps/americas'
 
 SCALE = 4.77
@@ -113,62 +132,70 @@ except Exception as e:
     raise
 
 # ==============================================================================
-# 6. LEITURA DOS JSONS LOCAIS (sem chamar GEE)
+# 6. LISTA DE FALTANTES + PROGRESSO
 # ==============================================================================
 
-def load_all_grades() -> list:
-    """
-    Lê grades_rural_all.json — universo completo gerado pelo setup.
-    Retorna lista de dicts [{'system_index': str, 'quantidade': int}, ...]
-    já ordenada decrescente por quantidade.
-    """
-    path = _LOG_DIR / 'grades_rural_all.json'
+def load_ids_file(path: Path, year: int) -> list:
+    """Lê CSV region_id,year,quantidade. Mantém a ordem do arquivo."""
     if not path.exists():
-        log.error(f'Arquivo de universo não encontrado: {path}')
-        log.error('Execute primeiro: python setup_grades_rural.py')
+        log.error(f'CSV não encontrado: {path}')
         sys.exit(1)
-    entries = json.loads(path.read_text(encoding='utf-8'))
-    log.info(f'Universo carregado: {len(entries)} grades — {path.name}')
+    entries, seen = [], set()
+    with open(path, newline='', encoding='utf-8') as f:
+        for row in csv.DictReader(f):
+            rid = row['region_id'].strip()
+            if row.get('year') and int(row['year']) != year:
+                continue
+            if rid in seen:
+                continue
+            seen.add(rid)
+            entries.append({'system_index': rid,
+                            'quantidade': int(row.get('quantidade') or 0)})
+    log.info(f'Faltantes no CSV (ano {year}): {len(entries)} — {path.name}')
     return entries
 
 
-def load_submitted_ids(year: int) -> set:
-    """
-    Lê todos os JSONs grades_rural_<year>_*.json em _LOG_DIR e retorna
-    o conjunto de system_index já submetidos para este ano.
-    Ignora o arquivo de universo (grades_rural_all_<year>.json).
-    """
-    done: set = set()
-    pattern   = f'grades_rural_{year}_*.json'
-    log_files = sorted(_LOG_DIR.glob(pattern))
-
-    if not log_files:
-        log.info(f'Nenhum log de submissão anterior encontrado para o ano {year}.')
-        return done
-
-    for lf in log_files:
+def load_batch_logs(year: int) -> dict:
+    """{region_id: task_id} da tentativa mais recente, a partir dos logs faltantes_<ano>_*.json."""
+    last = {}
+    for lf in sorted(_LOG_DIR.glob(f'faltantes_{year}_*.json')):
         try:
-            entries = json.loads(lf.read_text(encoding='utf-8'))
-            for entry in entries:
-                sid = entry.get('system_index')
-                if sid:
-                    done.add(sid)
+            for e in json.loads(lf.read_text(encoding='utf-8')):
+                if e.get('task_id'):
+                    last[e['system_index']] = e['task_id']
         except Exception as exc:
             log.warning(f'Erro ao ler log {lf.name}: {exc}')
-
-    log.info(f'Grades já submetidas (ano {year}): {len(done)} — de {len(log_files)} arquivo(s)')
-    return done
+    return last
 
 
-def load_pending_grades(year: int) -> list:
-    """
-    Retorna lista de dicts {system_index, quantidade} que ainda não foram
-    submetidas, comparando apenas JSONs locais (sem chamar o GEE).
-    """
-    all_grades   = load_all_grades()
-    already_done = load_submitted_ids(year)
-    pending = [g for g in all_grades if g['system_index'] not in already_done]
-    log.info(f'Grades pendentes: {len(pending)} de {len(all_grades)} total')
+def task_states(task_ids: list) -> dict:
+    """{task_id: state} consultando o GEE em blocos."""
+    states = {}
+    for i in range(0, len(task_ids), 100):
+        for st in ee.data.getTaskStatus(task_ids[i:i + 100]):
+            states[st['id']] = st
+    return states
+
+
+def load_pending(year: int) -> list:
+    faltantes = load_ids_file(IDS_FILE, year)
+    last      = load_batch_logs(year)
+    if not last:
+        log.info('Nenhum batch anterior registrado.')
+        return faltantes
+
+    states = task_states(list(last.values()))
+    skip, retry = set(), 0
+    for rid, tid in last.items():
+        st = states.get(tid, {}).get('state', 'UNKNOWN')
+        if st in ('COMPLETED', 'READY', 'RUNNING'):
+            skip.add(rid)
+        else:
+            retry += 1
+    log.info(f'Batches anteriores: {len(last)} grades — '
+             f'concluídas/ativas: {len(skip)}  |  falharam (voltam p/ fila): {retry}')
+    pending = [g for g in faltantes if g['system_index'] not in skip]
+    log.info(f'Pendentes: {len(pending)} de {len(faltantes)}')
     return pending
 
 
@@ -228,7 +255,7 @@ def wait_for_task_slot(max_active: int, poll_s: int = 30):
         time.sleep(poll_s)
 
 
-def submit_task(region_id: str, geom, year: int, submitted: int, n_tasks: int):
+def submit_task(region_id: str, geom, year: int) -> str:
     task_name = f'{region_id}_{year}'
     wait_for_task_slot(MAX_ACTIVE_TASKS)
     image = build_nicfi_mosaic(year, geom)
@@ -245,22 +272,32 @@ def submit_task(region_id: str, geom, year: int, submitted: int, n_tasks: int):
         formatOptions  = {'cloudOptimized': True},
     )
     task.start()
-    log.info(f'  ✓ Submetida [{submitted}/{n_tasks}]: {task_name}')
     time.sleep(0.5)
+    return task.id
+
+
+def wait_batch(entries: list, poll_s: int):
+    """Bloqueia até todas as tasks do batch saírem de READY/RUNNING."""
+    ids = [e['task_id'] for e in entries]
+    while True:
+        states = task_states(ids)
+        cnt = {}
+        for st in states.values():
+            cnt[st['state']] = cnt.get(st['state'], 0) + 1
+        ativos = cnt.get('READY', 0) + cnt.get('RUNNING', 0)
+        log.info(f'  status batch: {cnt}')
+        if ativos == 0:
+            return states
+        time.sleep(poll_s)
 
 
 # ==============================================================================
 # 8. PIPELINE PRINCIPAL
 # ==============================================================================
 
-def save_log(submitted_entries: list, year: int):
-    """Salva JSON com as grades submetidas nesta execução."""
-    today    = datetime.now().strftime('%Y%m%d_%H%M%S')
-    log_path = _LOG_DIR / f'grades_rural_{year}_{today}.json'
-    log_path.write_text(
-        json.dumps(submitted_entries, indent=2, ensure_ascii=False),
-        encoding='utf-8',
-    )
+def save_log(entries: list, year: int, stamp: str):
+    log_path = _LOG_DIR / f'faltantes_{year}_{stamp}.json'
+    log_path.write_text(json.dumps(entries, indent=2, ensure_ascii=False), encoding='utf-8')
     log.info(f'Log salvo: {log_path}')
 
 
@@ -269,55 +306,86 @@ def main():
     log.info(f'Ano        : {YEAR}')
     log.info(f'Limit      : {LIMIT} grades')
     log.info(f'Drive      : {DRIVE_FOLDER}')
-    log.info(f'Log dir    : {_LOG_DIR}')
-    log.info(f'Asset grade: {ASSET_GRADE_FV}')
+    log.info(f'CSV ids    : {IDS_FILE}')
+    log.info(f'Asset grade: {ASSET_GRADE_BR}')
     log.info('=' * 60)
 
-    # Pendentes = universo (JSON local) - já submetidas (logs locais); sem chamar GEE
-    pending = load_pending_grades(YEAR)
-
-    batch = pending[:LIMIT]
+    pending = load_pending(YEAR)
+    batch   = pending[:LIMIT]
     if not batch:
-        log.info('Nenhuma grade nova para submeter. Pipeline concluído.')
+        log.info('Nenhuma grade pendente. Pipeline concluído.')
         return
 
-    n_tasks  = len(batch)
+    grid_br = ee.FeatureCollection(ASSET_GRADE_BR)
+    ids     = [g['system_index'] for g in batch]
+
+    # confere de uma vez se todos os ids existem na grade BR
+    found = set(grid_br.filter(ee.Filter.inList('system:index', ids))
+                       .aggregate_array('system:index').getInfo())
+    missing_geom = [i for i in ids if i not in found]
+    if missing_geom:
+        log.warning(f'{len(missing_geom)} id(s) não existem na grade BR — pulados: {missing_geom}')
+
+    stamp   = datetime.now().strftime('%Y%m%d_%H%M%S')
+    entries = []
+    n_tasks = len(batch) - len(missing_geom)
     log.info(f'Submetendo {n_tasks} grade(s) — ano {YEAR}')
-    log.info('=' * 60)
-
-    grid_fv = ee.FeatureCollection(ASSET_GRADE_FV)
-
-    submitted_entries = []
-    submitted_count   = 0
 
     for grade in batch:
-        region_id  = grade['system_index']
-        quantidade = grade['quantidade']
-
-        feature = grid_fv.filter(ee.Filter.eq('system:index', region_id)).first()
-        geom    = feature.geometry()
-
-        submitted_count += 1
-        log.info(f'\n{"="*60}')
-        log.info(f'Grade: {region_id}  qtd_fv={quantidade}  ({submitted_count}/{n_tasks})')
-
+        region_id = grade['system_index']
+        if region_id in missing_geom:
+            continue
+        geom = grid_br.filter(ee.Filter.eq('system:index', region_id)).first().geometry()
         try:
-            submit_task(region_id, geom, YEAR, submitted_count, n_tasks)
-            submitted_entries.append({
+            task_id = submit_task(region_id, geom, YEAR)
+            entries.append({
                 'system_index': region_id,
-                'quantidade':   quantidade,
+                'quantidade':   grade['quantidade'],
                 'year':         YEAR,
                 'task_name':    f'{region_id}_{YEAR}',
+                'task_id':      task_id,
+                'submitted_at': datetime.now().isoformat(timespec='seconds'),
             })
+            log.info(f'  ✓ [{len(entries)}/{n_tasks}] {region_id}  qtd_fv={grade["quantidade"]}  task={task_id}')
         except Exception as exc:
             log.error(f'  Erro ao submeter {region_id}: {exc}')
+        # salva a cada 10 submissões: se o script cair, o progresso não se perde
+        if entries and len(entries) % 10 == 0:
+            save_log(entries, YEAR, stamp)
 
-    log.info(f'\n{"="*60}')
-    log.info(f'Concluído. {submitted_count} tarefa(s) submetida(s).')
-    log.info('Monitore em: https://code.earthengine.google.com/tasks')
+    if not entries:
+        log.error('Nenhuma task submetida.')
+        return
+    save_log(entries, YEAR, stamp)
 
-    if submitted_entries:
-        save_log(submitted_entries, YEAR)
+    restantes = len(pending) - len(entries)
+    log.info(f'Submetidas: {len(entries)}  |  restam na fila: {restantes}')
+
+    if WAIT:
+        log.info('Aguardando tasks do batch…  (Ctrl+C para sair; o log já está salvo)')
+        states = wait_batch(entries, POLL_S)
+        for e in entries:
+            st = states.get(e['task_id'], {})
+            e['state'] = st.get('state')
+            if st.get('error_message'):
+                e['error_message'] = st['error_message']
+        save_log(entries, YEAR, stamp)
+
+        ok   = [e for e in entries if e['state'] == 'COMPLETED']
+        fail = [e for e in entries if e['state'] != 'COMPLETED']
+        log.info('=' * 60)
+        log.info(f'COMPLETED: {len(ok)}   FAILED/CANCELLED: {len(fail)}')
+        for e in fail:
+            log.info(f'  ✗ {e["task_name"]}  {e["state"]}  {e.get("error_message", "")[:150]}')
+        log.info('Falhas voltam para a fila na próxima execução.')
+    else:
+        log.info('Monitore em: https://code.earthengine.google.com/tasks')
+
+    log.info('=' * 60)
+    log.info('Próximos passos:')
+    log.info(f'  1. Transferir TIFs de "{DRIVE_FOLDER}" para DS_FV_TIFs_scaled/PREDICT_V2 (outra conta)')
+    log.info(f'  2. Apagar os TIFs de "{DRIVE_FOLDER}" nesta conta e ESVAZIAR A LIXEIRA')
+    log.info('  3. Rodar este script de novo para o próximo batch')
 
 
 if __name__ == '__main__':

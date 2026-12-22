@@ -17,7 +17,7 @@ O que faz:
   4. Encerra.
 
 Após concluído (e o asset GEE exportado), execute o script principal:
-  python export_mosaicTIF_GEEtoDrive_rural.py --drive-folder ... --year ...
+  python export_mosaicTIF_GEEtoDrive_rural.py  (parâmetros via input)
 
 Uso:
   python setup_grades_rural.py
@@ -191,7 +191,7 @@ def main():
     log.info('=' * 60)
     log.info('Setup concluído.')
     log.info('Próximo passo (após asset exportado):')
-    log.info('  python export_mosaicTIF_GEEtoDrive_rural.py --drive-folder <pasta> --year <ano>')
+    log.info('  python export_mosaicTIF_GEEtoDrive_rural.py  (parâmetros via input)')
     log.info('=' * 60)
 
 

@@ -177,7 +177,7 @@ def main():
 
     if pending_ids:
         log.info(f'Próximo passo — submeter {len(pending_ids)} grade(s) pendente(s):')
-        log.info(f'  python export_mosaicTIF_GEEtoDrive_rural.py --drive-folder <pasta> --year {YEAR} --limit <N>')
+        log.info(f'  python export_mosaicTIF_GEEtoDrive_rural.py  (parâmetros via input)')
     else:
         log.info('Todas as grades do universo foram exportadas com sucesso!')
 
